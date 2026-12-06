@@ -101,6 +101,14 @@ error_t p9_rpc_noreply (enum p9_message_type request_type,
    connection is known to be dead.  */
 void p9_wait_bg_writes (void);
 
+/* Send the peropen's coalesced write buffer (io-write.c) as one
+   fire-and-forget T-write.  Caller holds np->lock.  Clears the
+   buffer even on error (write-behind loss policy).  Declared here
+   rather than in 9pfs.h because 9p-rpc.h is included first by most
+   handlers; struct protid is complete via 9pfs.h in includers.  */
+struct protid;
+error_t p9_flush_wbuf (struct protid *protid);
+
 /* Whether fire-and-forget requests can be sent right now.  When this
    returns false, fall back to the synchronous path.  */
 int p9_bg_writes_usable (void);

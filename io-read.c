@@ -135,6 +135,14 @@ S_io_read (struct protid *protid,
   if (err)
     goto out;
 
+  /* Read-your-writes: land coalesced data before reading it back.  */
+  if (po->wbuf_len > 0)
+    {
+      err = p9_flush_wbuf (protid);
+      if (err)
+        goto out;
+    }
+
   if (amount > *datalen)
     {
       /* Too large for the inline reply buffer.  Read into the cached

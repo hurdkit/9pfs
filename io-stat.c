@@ -45,6 +45,20 @@ S_io_stat (struct protid *pi, io_statbuf_t *statbuf)
 
   np = pi->po->np;
 
+  /* Land coalesced writes so st_size reflects buffered data.
+     Writes already invalidate last_stat, but the cached-st_size
+     path below would otherwise serve the pre-write size.  */
+  if (pi->po->wbuf_len > 0)
+    {
+      error_t ferr;
+
+      pthread_mutex_lock (&np->lock);
+      ferr = p9_flush_wbuf (pi);
+      pthread_mutex_unlock (&np->lock);
+      if (ferr)
+        return ferr;
+    }
+
   /* Cache stats for up to 5 seconds.  */
   if (time (NULL) <= np->last_stat + 5)
     goto have_stat;

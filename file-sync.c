@@ -36,11 +36,22 @@ S_file_sync (struct protid *pi, int wait, int omit_metadata)
     /* Should we return EROFS?  */
     return 0;
 
-  /* Drain the write-behind queue first.  The outstanding count is
-     global, so this waits for every fire-and-forget write in the
-     filesystem, not just this file.  That is the scope choice made
-     in 9p-rpc.c.  Sending the sync request afterwards guarantees the
-     server sees the writes before the sync.  */
+  /* Land this open's coalesced writes first (np->lock, like every
+     handler), then drain the write-behind queue.  The outstanding
+     count is global, so this waits for every fire-and-forget write
+     in the filesystem, not just this file.  That is the scope choice
+     made in 9p-rpc.c.  Sending the sync request afterwards
+     guarantees the server sees the writes before the sync.  */
+  if (pi->po->wbuf_len > 0)
+    {
+      struct protid *flush_pi = pi;
+
+      pthread_mutex_lock (&pi->po->np->lock);
+      err = p9_flush_wbuf (flush_pi);
+      pthread_mutex_unlock (&pi->po->np->lock);
+      if (err)
+        return err;
+    }
   p9_wait_bg_writes ();
 
 

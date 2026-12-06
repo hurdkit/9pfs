@@ -112,6 +112,14 @@ struct peropen
   mach_port_t root_parent;
   uint64_t root_qid_path;
   int user_open_flags;
+
+  /* Write-coalescing buffer for unsynced sequential writes (see
+     io-write.c).  Guarded by np->lock, like offset.  wbuf_start is
+     the file offset of wbuf[0]; wbuf_len bytes are buffered but not
+     yet sent.  A zero wbuf_len means no pending data.  */
+  char *wbuf;
+  loff_t wbuf_start;
+  size_t wbuf_len;
 };
 
 struct protid

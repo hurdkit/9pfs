@@ -40,6 +40,17 @@ S_file_set_size (struct protid *pi, loff_t new_size)
   if (p9_readonly)
     return EROFS;
 
+  /* Land coalesced writes before truncating/extending, so the new
+     size is taken against the file as written so far.  */
+  if (pi->po->wbuf_len > 0)
+    {
+      pthread_mutex_lock (&pi->po->np->lock);
+      err = p9_flush_wbuf (pi);
+      pthread_mutex_unlock (&pi->po->np->lock);
+      if (err)
+        return err;
+    }
+
   pi->po->np->last_stat = 0;
 
   if (p9_version >= P9_VERSION_2000_L)

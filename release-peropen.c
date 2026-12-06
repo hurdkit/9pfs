@@ -20,6 +20,7 @@
 #define _GNU_SOURCE 1
 
 #include "9pfs.h"
+#include <stdlib.h>
 
 void
 p9_release_peropen (struct peropen *po)
@@ -30,6 +31,13 @@ p9_release_peropen (struct peropen *po)
     return;
 
   pthread_mutex_lock (&po->np->lock);
+  /* Last reference: buffered writes can no longer be flushed via a
+     protid (each protid owns its io_fid), so drop them with the
+     buffer.  Protid release flushes before clunking (see
+     release-protid.c), which is the normal close path.  */
+  free (po->wbuf);
+  po->wbuf = NULL;
+  po->wbuf_len = 0;
   p9_nput (po->np);
 
   if (MACH_PORT_VALID (po->root_parent))

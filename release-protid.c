@@ -29,6 +29,17 @@ p9_release_protid (void *arg)
   error_t err;
   struct protid *pi = arg;
 
+  /* Land coalesced writes before clunking either fid.  np->lock
+     serializes with S_io_write's buffering, matching every other
+     handler's discipline.  Errors follow write-behind policy:
+     logged by the background machinery, never reported here.  */
+  if (pi->po->wbuf_len > 0 && pi->io_fid != P9_NO_FID)
+    {
+      pthread_mutex_lock (&pi->po->np->lock);
+      p9_flush_wbuf (pi);
+      pthread_mutex_unlock (&pi->po->np->lock);
+    }
+
   if (pi->walk_fid != P9_NO_FID)
     {
       err = p9_rpc (P9_CLUNK_REQUEST,

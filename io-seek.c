@@ -20,6 +20,7 @@
 #define _GNU_SOURCE 1
 
 #include "9pfs.h"
+#include "9p-rpc.h"
 #include "io_S.h"
 #include <fcntl.h>
 #include <errno.h>
@@ -42,6 +43,11 @@ S_io_seek (struct protid *protid,
   np = po->np;
 
   pthread_mutex_lock (&np->lock);
+
+  /* Land coalesced writes before moving the offset, so a later
+     write/read at the new offset cannot overtake buffered data.  */
+  if (!err && po->wbuf_len > 0)
+    err = p9_flush_wbuf (protid);
 
   /* Update OFFSET to reflect the desired offset
      from the beginning of the file.  */
