@@ -22,6 +22,7 @@
 #include "9pfs.h"
 #include "9p-rpc.h"
 #include <string.h>
+#include <stdatomic.h>
 #include <mach.h>
 #include <hurd/fsys.h>
 #include <hurd/ports.h>
@@ -194,21 +195,17 @@ p9_startup (void)
   assert_perror_backtrace (err);
 }
 
-error_t
-p9_ensure_open (struct protid *pi, int flags)
+/* Open FID on the server with the access mode for FLAGS (plus any
+   access mode already open, so an upgrade preserves the old access).
+   Caller holds np->lock.  */
+static error_t
+p9_open_fid (struct protid *pi, uint32_t fid, int flags)
 {
   error_t err;
   unsigned char core_mode;
   uint32_t l_flags;
-
-  uint32_t new_fid;
   uint32_t max_message_size;
-  uint16_t n_qids;
   struct p9_qid qid;
-
-  /* Check if it's already open with (at least) those flags.  */
-  if ((pi->server_open_flags & flags) == flags)
-    return 0;
 
   switch ((flags | pi->server_open_flags) & O_RDWR)
     {
@@ -231,41 +228,14 @@ p9_ensure_open (struct protid *pi, int flags)
   if (flags & O_EXEC)
     core_mode |= 3;
 
-  /* TODO: Do the below requests concurrently.  */
-
-  if (pi->walk_fid == P9_NO_FID)
-    return EBADF;
-
-  if (pi->io_fid != P9_NO_FID)
-    {
-      /* Close any existing I/O fid.  */
-      err = p9_rpc (P9_CLUNK_REQUEST,
-                    "4", pi->io_fid, "");
-      if (err)
-        error (0, err, "Failed to clunk fid");
-      pi->io_fid = P9_NO_FID;
-      pi->server_open_flags = 0;
-    }
-
-  /* Duplicate the walk fid to a fresh one that
-     will become the new I/O fid.  */
-  new_fid = p9_fid_alloc ();
-  err = p9_rpc (P9_WALK_REQUEST,
-                "442", pi->walk_fid, new_fid, 0,
-                "2", &n_qids);
-  if (err)
-    return err;
-
-  pi->io_fid = new_fid;
-
   if (p9_version >= P9_VERSION_2000_L)
     err = p9_rpc (P9_LOPEN_REQUEST,
-                  "44", new_fid, l_flags,
+                  "44", fid, l_flags,
                   "1484", &qid.type, &qid.version, &qid.path,
                   &max_message_size);
   else
     err = p9_rpc (P9_OPEN_REQUEST,
-                  "41", new_fid, core_mode,
+                  "41", fid, core_mode,
                   "1484", &qid.type, &qid.version, &qid.path,
                   &max_message_size);
 
@@ -278,6 +248,131 @@ p9_ensure_open (struct protid *pi, int flags)
         pi->po->np->max_message_size = max_message_size;
     }
 
+  return err;
+}
+
+/* Clunk FID fire-and-forget.  The fid number is forgotten by the
+   caller either way (fids are never reused client-side), so when
+   the background submit cannot be used (outstanding cap hit, or
+   the reader is dead) simply drop the clunk and let the server
+   slot leak until disconnect.  Never fall back to a blocking
+   p9_rpc here: callers hold np->lock, and a synchronous clunk can
+   deadlock against the reading-token handoff (the background
+   reader may consume the Rclunk header and keep the token while
+   this thread sleeps holding np->lock).  That is exactly the
+   wedge release-protid avoids by dropping.  Caller holds np->lock.  */
+static void
+p9_clunk_fid (uint32_t fid)
+{
+  error_t err;
+
+  err = p9_rpc_noreply_try (P9_CLUNK_REQUEST, "4", fid);
+  if (err)
+    {
+      /* Rate-limit the diagnostic: under sustained cap saturation
+         this would otherwise log once per dropped fid. */
+      static _Atomic unsigned int drops;
+      unsigned int n = atomic_fetch_add (&drops, 1);
+      if (n == 0 || (n & 0x3FF) == 0)
+        error (0, err, "Dropping clunk for fid %d (%u dropped so far)",
+               fid, n + 1);
+    }
+}
+
+error_t
+p9_ensure_open (struct protid *pi, int flags)
+{
+  error_t err;
+  uint32_t new_fid;
+  uint16_t n_qids;
+  boolean_t aliased, is_dir;
+
+  /* Check if it's already open with (at least) those flags.  */
+  if ((pi->server_open_flags & flags) == flags)
+    return 0;
+
+  /* TODO: Do the below requests concurrently.  */
+
+  if (pi->walk_fid == P9_NO_FID)
+    return EBADF;
+
+  /* Directories are never opened for I/O by the lookup path, and
+     their walk fid must stay walkable for child lookups, readdir
+     dup walks, and the io_map pager dup.  Opening it in place
+     would make every later Twalk-from-this-fid depend on the
+     server cloning opened fids, which the 9P2000.L spec does not
+     guarantee.  Keep directories on the classic dup shape: a
+     separate io fid, walk fid left unopened.  */
+  is_dir = (pi->po->np->qid.type & (P9_MODE_DIR >> 24)) != 0;
+
+  /* An opened fid cannot be re-opened, so an access-mode upgrade
+     cannot happen in place: retire the opened fid and open a fresh
+     one.  Created files alias walk_fid == io_fid (one fid, opened
+     by Tlcreate); clunking it would destroy the walk fid too, so
+     there the alias is broken first with a dup to serve as the new
+     walk fid, then the old fid is retired.  Every other first open
+     of a regular file happens directly on the walk fid, saving the
+     dup Twalk.  */
+  aliased = (pi->io_fid != P9_NO_FID && pi->io_fid == pi->walk_fid);
+  if (pi->io_fid != P9_NO_FID && pi->server_open_flags != 0)
+    {
+      if (aliased)
+        {
+          new_fid = p9_fid_alloc ();
+          err = p9_rpc (P9_WALK_REQUEST,
+                        "442", pi->walk_fid, new_fid, 0,
+                        "2", &n_qids);
+          if (err)
+            return err;
+          pi->walk_fid = new_fid;
+          p9_clunk_fid (pi->io_fid);
+        }
+      else
+        p9_clunk_fid (pi->io_fid);
+      pi->io_fid = P9_NO_FID;
+      pi->server_open_flags = 0;
+    }
+
+  /* Regular files: open the walk fid in place.  On failure fall
+     through to the classic dup shape below, which also covers
+     servers that cannot open a fid in place at all.  */
+  if (!is_dir)
+    {
+      err = p9_open_fid (pi, pi->walk_fid, flags);
+      if (!err)
+        {
+          pi->io_fid = pi->walk_fid;
+          return 0;
+        }
+    }
+
+  /* Classic shape: walk a fresh fid from the walk fid and open
+     that, leaving walk_fid unopened for stat/lookup.  Reaching
+     here with an io_fid set means the in-place open above failed
+     while an unopened io fid from an earlier partial attempt
+     still exists; retire it before walking a replacement.  */
+  if (pi->io_fid != P9_NO_FID && pi->io_fid != pi->walk_fid)
+    {
+      p9_clunk_fid (pi->io_fid);
+      pi->io_fid = P9_NO_FID;
+    }
+
+  new_fid = p9_fid_alloc ();
+  err = p9_rpc (P9_WALK_REQUEST,
+                "442", pi->walk_fid, new_fid, 0,
+                "2", &n_qids);
+  if (err)
+    return err;
+
+  pi->io_fid = new_fid;
+  err = p9_open_fid (pi, new_fid, flags);
+  if (err)
+    {
+      /* Retire the fid we just walked so the protid does not carry
+         a known-unopenable fid into the next call.  */
+      p9_clunk_fid (new_fid);
+      pi->io_fid = P9_NO_FID;
+    }
   return err;
 }
 

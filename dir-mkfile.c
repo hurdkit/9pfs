@@ -166,23 +166,14 @@ S_dir_mkfile (struct protid *dir, int flags,
       return err;
     }
 
+  /* Tlcreate already opened the fid; alias walk_fid onto it
+     instead of spending a dup Twalk (see dir_lookup's created
+     path).  */
   pi->io_fid = fid;
-  pi->server_open_flags |= (flags & O_ACCMODE);
-
-  {
-    uint32_t wf;
-    wf = p9_fid_alloc ();
-    err = p9_rpc (P9_WALK_REQUEST,
-                  "442", fid, wf, 0,
-                  "2", &n_qids);
-    if (err)
-      {
-        ports_port_deref (pi);
-        p9_nrele (np);
-        return err;
-      }
-    pi->walk_fid = wf;
-  }
+  pi->walk_fid = fid;
+  /* Tlcreate opened the fid with these flags; seed so a later
+     ensure_open with the same access is a no-op.  */
+  pi->server_open_flags = flags & (O_ACCMODE | O_EXEC);
 
   *newnode = ports_get_right (pi);
   *newnode_poly = MACH_MSG_TYPE_MAKE_SEND;

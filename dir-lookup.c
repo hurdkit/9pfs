@@ -587,15 +587,18 @@ found:
 
   if (have_created)
     {
-      uint32_t wf;
-
+      /* Tlcreate already opened the fid.  Alias walk_fid onto it
+         instead of spending a dup Twalk for a second fid: one fid
+         serves stat, lookup, and I/O, and release/upgrade paths
+         break the alias before clunking.  */
       npi->io_fid = create_fid;
       create_fid = P9_NO_FID;
-      err = dup_fid (npi->io_fid, &wf);
-      if (err)
-        goto out;
-      npi->walk_fid = wf;
-      npi->server_open_flags |= (flags & O_ACCMODE);
+      npi->walk_fid = npi->io_fid;
+      /* Tlcreate opened the fid with the create flags, not just
+         O_ACCMODE: seed server_open_flags from the full request so
+         a later ensure_open with the same access is a no-op
+         instead of a redundant re-open attempt on an open fid.  */
+      npi->server_open_flags = flags & (O_ACCMODE | O_EXEC);
       if (max_message_size > 0 && max_message_size < p9_max_message_size)
         nnp->max_message_size = max_message_size;
       else
