@@ -44,19 +44,20 @@ static uint16_t next_tag = ~0;
 
 static pthread_mutex_t write_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* Write-behind machinery.
+/* Fire-and-forget machinery.
 
    S_io_write can send a T-write and return without waiting for the
-   server to confirm it.  Such a request is registered in the interest
-   table like any other, but no thread waits on its condition
-   variable.  The reply is collected by whoever reads it off the
-   connection: the background reader thread, or a foreground thread
-   that happens to be reading when the reply arrives.
+   server to confirm it, and releasing a protid can send its Tclunks
+   the same way.  Such requests are registered in the interest table
+   like any other, but no thread waits on their condition variables.
+   Replies are collected by whoever reads them off the connection:
+   the background reader thread, or a foreground thread that happens
+   to be reading when a reply arrives.
 
    Scope choice: the outstanding count and the drain condition are
    global, not per node.  A sync on any file waits for every
-   outstanding background write in the whole filesystem.  That is the
-   simplest correct scope for a single shared 9P connection.  */
+   outstanding background request in the whole filesystem.  That is
+   the simplest correct scope for a single shared 9P connection.  */
 /* Background write-behind state: the wakeup and drain conditions, the
    outstanding write count, and the reader lifecycle flags.  */
 struct p9_background {
@@ -81,9 +82,9 @@ static struct p9_background bg = {
   .dead = 0,
 };
 
-/* Cap on unacknowledged fire-and-forget writes.  Bounds the interest
-   table and the tags one writer can hold.  At the cap the sender
-   waits for replies to arrive first.  */
+/* Cap on unacknowledged fire-and-forget requests.  Bounds the
+   interest table and the tags one sender can hold.  At the cap the
+   sender waits for replies to arrive first.  */
 #define P9_BG_MAX_OUTSTANDING 128
 
 static void p9_collect_bg_reply (struct p9_response_interest *interest);
@@ -1072,20 +1073,37 @@ p9_recv_collected (struct p9_response_interest *interest,
   return err;
 }
 
-/* Collect the reply to a fire-and-forget write.  The interest is
+/* Collect the reply to a fire-and-forget request.  The interest is
    already unregistered and its header fields are filled in.  The
    caller holds the reading token.  Reading the body releases the
    token again.  Errors are logged, never reported to the client,
-   since the client was already told the write succeeded.  */
+   since the caller was already told the request succeeded.  */
 static void
 p9_collect_bg_reply (struct p9_response_interest *interest)
 {
   error_t err;
-  uint32_t count = 0;
 
-  err = p9_recv_collected (interest, P9_WRITE_REQUEST, "4", &count);
+  switch (interest->bg_request_type)
+    {
+    case P9_WRITE_REQUEST:
+      {
+        uint32_t count = 0;
+        err = p9_recv_collected (interest, P9_WRITE_REQUEST, "4", &count);
+        break;
+      }
+    case P9_CLUNK_REQUEST:
+      /* Rclunk carries no body; consume the header-only message. */
+      err = p9_recv_collected (interest, P9_CLUNK_REQUEST, "");
+      break;
+    default:
+      /* Fire-and-forget is only ever used for writes and clunks;
+         anything else would desynchronize the stream framing.  */
+      assert_backtrace (!"unexpected background request type");
+      err = EIO;
+      break;
+    }
   if (err)
-    error (0, err, "background write failed");
+    error (0, err, "background reply failed");
 
   pthread_cond_destroy (&interest->cond);
   free (interest);
@@ -1098,7 +1116,7 @@ p9_collect_bg_reply (struct p9_response_interest *interest)
 }
 
 /* The background reader thread.  It exists so that replies to
-   fire-and-forget writes are collected even when no foreground
+   fire-and-forget requests are collected even when no foreground
    request is in flight.  It runs the same receive discipline as the
    foreground path: take the reading token, read a header, then either
    consume a background reply itself, or hand a foreground reply to
@@ -1175,7 +1193,7 @@ p9_bg_reader (void *unused)
   some_thread_is_reading = 0;
   pthread_mutex_unlock (&mutex);
  dead_notoken:
-  /* Outstanding background writes will never be answered, so stop
+  /* Outstanding background requests will never be answered, so stop
      counting them and let sync callers through.  Foreground requests
      fail on their own from here on.  Their interests stay registered
      in the table.  The connection is dead either way.  */
@@ -1209,7 +1227,7 @@ p9_start_bg_reader (void)
   if (err)
     {
       error (0, err, "pthread_create of the background reader failed,"
-             " writes stay synchronous");
+             " fire-and-forget stays synchronous");
       /* Mark the machinery dead so writes take the synchronous path,
          then give the flag back so a later call can retry.  The
          order matters: the retry acquires the flag, so it has to
@@ -1235,10 +1253,10 @@ p9_bg_writes_usable (void)
   return !atomic_load_explicit (&bg.dead, memory_order_acquire);
 }
 
-/* Wait until fewer than MAX fire-and-forget writes are outstanding,
+/* Wait until fewer than MAX fire-and-forget requests are outstanding,
    or until the connection is known to be dead.  */
-static void
-p9_wait_bg_writes_outstanding (uint32_t max)
+void
+p9_wait_bg_requests_outstanding (uint32_t max)
 {
   pthread_mutex_lock (&mutex);
   /* bg.outstanding belongs to the mutex, bg.dead is atomic on its
@@ -1252,19 +1270,20 @@ p9_wait_bg_writes_outstanding (uint32_t max)
 void
 p9_wait_bg_writes (void)
 {
-  p9_wait_bg_writes_outstanding (1);
+  p9_wait_bg_requests_outstanding (1);
 }
 
 /* Send a request and return without waiting for its reply.  The
    reply is collected and freed by the background machinery whenever
    it arrives.  Used for writes whose errors the caller has chosen
-   not to report, see S_io_write.  */
-error_t
-p9_rpc_noreply (enum p9_message_type request_type,
-                const char *request_format, ...)
+   not to report (see S_io_write) and for clunks, whose errors are
+   likewise unreportable at release time.  */
+static error_t
+p9_vrpc_noreply (enum p9_message_type request_type,
+                 const char *request_format, va_list *ap,
+                 int try_only)
 {
   error_t err;
-  va_list ap;
   struct p9_response_interest *interest;
 
   interest = calloc (1, sizeof (*interest));
@@ -1273,13 +1292,15 @@ p9_rpc_noreply (enum p9_message_type request_type,
 
   pthread_cond_init (&interest->cond, NULL);
   interest->background = 1;
+  interest->bg_request_type = request_type;
 
   if (atomic_load_explicit (&bg.dead, memory_order_acquire))
     {
       err = EIO;
       goto out_free;
     }
-  p9_wait_bg_writes_outstanding (P9_BG_MAX_OUTSTANDING);
+  if (!try_only)
+    p9_wait_bg_requests_outstanding (P9_BG_MAX_OUTSTANDING);
   if (atomic_load_explicit (&bg.dead, memory_order_acquire))
     {
       err = EIO;
@@ -1290,8 +1311,15 @@ p9_rpc_noreply (enum p9_message_type request_type,
   if (err)
     goto out_free;
 
-  /* Count the write before sending it.  This way the reader can
-     never collect a reply while the count is still zero.  */
+  /* Count the request before sending it.  This way the reader can
+     never collect a reply while the count is still zero.  The
+     try-only cap check lives here, under the same lock as the
+     increment: checking earlier and incrementing later would let
+     concurrent submitters all pass the check and overshoot the
+     cap, after which the blocking submit path waits forever for
+     drain slots that try-only callers keep ... they do not wait,
+     but the interest table the cap exists to bound would grow
+     without limit under burst load.  */
   pthread_mutex_lock (&mutex);
   if (atomic_load_explicit (&bg.dead, memory_order_acquire))
     {
@@ -1302,14 +1330,19 @@ p9_rpc_noreply (enum p9_message_type request_type,
       err = EIO;
       goto out_free;
     }
+  if (try_only && bg.outstanding >= P9_BG_MAX_OUTSTANDING)
+    {
+      hurd_ihash_locp_remove (&interest_table, interest->locp);
+      pthread_mutex_unlock (&mutex);
+      err = EAGAIN;
+      goto out_free;
+    }
   bg.outstanding++;
   pthread_cond_signal (&bg.work_cond);
   pthread_mutex_unlock (&mutex);
 
-  va_start (ap, request_format);
   err = p9_vsend (request_type, interest->tag,
-                  request_format, &ap);
-  va_end (ap);
+                  request_format, ap);
 
   if (err)
     {
@@ -1329,5 +1362,31 @@ p9_rpc_noreply (enum p9_message_type request_type,
  out_free:
   pthread_cond_destroy (&interest->cond);
   free (interest);
+  return err;
+}
+
+error_t
+p9_rpc_noreply (enum p9_message_type request_type,
+                const char *request_format, ...)
+{
+  error_t err;
+  va_list ap;
+
+  va_start (ap, request_format);
+  err = p9_vrpc_noreply (request_type, request_format, &ap, 0);
+  va_end (ap);
+  return err;
+}
+
+error_t
+p9_rpc_noreply_try (enum p9_message_type request_type,
+                    const char *request_format, ...)
+{
+  error_t err;
+  va_list ap;
+
+  va_start (ap, request_format);
+  err = p9_vrpc_noreply (request_type, request_format, &ap, 1);
+  va_end (ap);
   return err;
 }

@@ -41,6 +41,11 @@ struct p9_response_interest
   /* Set for a fire-and-forget request.  No thread waits on the
      condition variable.  Whoever reads the reply consumes it.  */
   int background;
+  /* Request type of a background request, so its collector knows
+     which reply shape to expect: P9_WRITE_REQUEST replies carry a
+     count, P9_CLUNK_REQUEST replies carry nothing.  Unused for
+     foreground interests.  */
+  enum p9_message_type bg_request_type;
 };
 
 /* The characters supported inside FORMAT are:
@@ -93,13 +98,32 @@ error_t p9_rpc (enum p9_message_type request_type,
 
 /* Send a request the way p9_rpc does, but return without waiting for
    the reply.  The reply is collected in the background.  Its outcome,
-   including errors, is only logged, never reported to the client.  */
+   including errors, is only logged, never reported to the client.
+   Used for writes (write-behind) and clunks: fids are never reused
+   client-side, so an unanswered Tclunk cannot corrupt a later
+   request, and the sync paths that need ordering still drain
+   outstanding background requests first.  */
 error_t p9_rpc_noreply (enum p9_message_type request_type,
                         const char *request_format, ...);
 
+/* Like p9_rpc_noreply, but never blocks waiting for the outstanding
+   cap to drain: returns EAGAIN instead when the cap is hit.  For
+   callers that must not sleep (port release destructors), which
+   fall back to a synchronous request.  Returns EIO when the
+   background machinery is dead, so callers need only distinguish
+   EAGAIN from other errors.  */
+error_t p9_rpc_noreply_try (enum p9_message_type request_type,
+                            const char *request_format, ...);
+
 /* Wait until no fire-and-forget write is outstanding, or until the
-   connection is known to be dead.  */
+   connection is known to be dead.  Called by sync paths before they
+   rely on server state.  */
 void p9_wait_bg_writes (void);
+
+/* Wait until fewer than MAX fire-and-forget requests are outstanding.
+   Called by p9_rpc_noreply itself to bound the interest table: at the
+   cap the sender waits for replies to arrive first.  */
+void p9_wait_bg_requests_outstanding (uint32_t max);
 
 /* Send the peropen's coalesced write buffer (io-write.c) as one
    fire-and-forget T-write.  Caller holds np->lock.  Clears the
