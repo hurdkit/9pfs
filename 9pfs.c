@@ -40,6 +40,71 @@ mach_port_t p9_fsys_identity;
 
 struct pager_requests *p9_pager_requests;
 
+/* Fetch the qid (and Unix mode in *MODE when non-NULL) for the
+   file FID refers to, via Tgetattr on 9P2000.L or Tstat otherwise.
+   Used by dir_lookup for "."/empty lookups, where no component
+   walk produced a qid: synthesising one there misreports files
+   as directories and breaks trailing-slash ENOTDIR handling.  */
+error_t
+p9_qid_for_fid (uint32_t fid, struct p9_qid *qid, uint32_t *mode_out)
+{
+  error_t err;
+
+  if (p9_version >= P9_VERSION_2000_L)
+    {
+      uint64_t valid_mask;
+      uint32_t mode, uid, gid;
+      uint64_t nlink, rdev, size, blksize, blocks;
+      uint64_t atime_sec, atime_nsec, mtime_sec, mtime_nsec;
+      uint64_t ctime_sec, ctime_nsec, btime_sec, btime_nsec;
+      uint64_t gen, data_version;
+
+      err = p9_rpc (P9_GETATTR_REQUEST,
+                    "48", fid, (uint64_t) P9_GETATTR_MASK_ALL_DEFINED,
+                    "8148444888888888888888", &valid_mask,
+                    &qid->type, &qid->version, &qid->path,
+                    &mode, &uid, &gid, &nlink, &rdev, &size, &blksize,
+                    &blocks, &atime_sec, &atime_nsec, &mtime_sec,
+                    &mtime_nsec, &ctime_sec, &ctime_nsec, &btime_sec,
+                    &btime_nsec, &gen, &data_version);
+      if (err)
+        return err;
+      if (mode_out && (valid_mask & P9_GETATTR_MASK_MODE))
+        *mode_out = mode;
+      else if (mode_out)
+        *mode_out = 0;
+      if (!(valid_mask & P9_GETATTR_MASK_INO))
+        return EIO;
+      return 0;
+    }
+
+  {
+    uint16_t stat_size;
+    int long_stat;
+    struct p9_stat s = { 0 };
+
+    err = p9_rpc (P9_STAT_REQUEST,
+                  "4", fid,
+                  "2" P9_STAT_BASIC "?s444", &stat_size, &s.size,
+                  &s.type, &s.dev,
+                  &s.qid.type, &s.qid.version, &s.qid.path,
+                  &s.mode, &s.atime, &s.mtime, &s.length,
+                  &s.name, &s.uid, &s.gid, &s.muid,
+                  &long_stat,
+                  &s.extension, &s.n_uid, &s.n_gid, &s.n_muid);
+    if (err)
+      {
+        p9_stat_free (&s);
+        return err;
+      }
+    *qid = s.qid;
+    if (mode_out)
+      *mode_out = s.mode;
+    p9_stat_free (&s);
+    return 0;
+  }
+}
+
 void
 p9_startup (void)
 {
@@ -214,4 +279,36 @@ p9_ensure_open (struct protid *pi, int flags)
     }
 
   return err;
+}
+
+char *
+p9_fetch_link_target (struct node *np, uint32_t fid, error_t *err)
+{
+  char *target = NULL;
+  char *copy;
+
+  if (np->link_target)
+    {
+      copy = strdup (np->link_target);
+      *err = copy ? 0 : ENOMEM;
+      return copy;
+    }
+
+  *err = p9_rpc (P9_READLINK_REQUEST,
+                 "4", fid,
+                 "s", &target);
+  if (*err)
+    return NULL;
+
+  np->link_target = strdup (target ? target : "");
+  if (!np->link_target)
+    {
+      free (target);
+      *err = ENOMEM;
+      return NULL;
+    }
+  free (target);
+  copy = strdup (np->link_target);
+  *err = copy ? 0 : ENOMEM;
+  return copy;
 }

@@ -102,6 +102,22 @@ struct node
   struct node *parent;
   struct node *children;
   size_t children_count;
+
+  /* Cached symlink target from Treadlink, or NULL if not fetched
+     yet.  Symlink targets are immutable for the life of this node
+     (a fresh node is made per lookup), so no invalidation is
+     needed.  Guarded by lock.  */
+  char *link_target;
+
+  /* Set by dir_mkfile: this node was created unlinked under
+     temp_name in the directory reached by mkfile_dir_fid, so
+     file_set_translator can stash a pending symlink target here
+     and dir_link can realise it with Tsymlink.  Both are cleared
+     once the temp file is unlinked.  Guarded by lock.  */
+  boolean_t from_mkfile;
+  char *temp_name;
+  uint32_t mkfile_dir_fid;
+  char *pending_symlink_target;
 };
 
 struct peropen
@@ -167,6 +183,19 @@ enum
 };
 
 error_t p9_ensure_open (struct protid *pi, int flags);
+
+/* Fetch (and cache) the symlink target for NP via Treadlink on
+   FID, a fid referring to NP.  Returns a malloc'd string the
+   caller must free, or NULL on error with *ERR set.  Caller holds
+   np->lock.  Only valid for 9P2000.L symlink nodes.  */
+char *p9_fetch_link_target (struct node *np, uint32_t fid, error_t *err);
+
+/* Fetch the qid for FID (Tgetattr on 9P2000.L, Tstat otherwise).
+   When MODE_OUT is non-NULL, also store the server mode there
+   (0 when the server did not report one).  Used by dir_lookup
+   for "."/empty lookups that produced no walk qid.  */
+error_t p9_qid_for_fid (uint32_t fid, struct p9_qid *qid,
+                        uint32_t *mode_out);
 
 /* For MIG.  */
 typedef struct protid *protid_t;

@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <mach.h>
+#include <string.h>
+#include <stdlib.h>
 
 /* Reply buffer for reads too large for MIG's inline reply buffer.
 
@@ -128,9 +130,53 @@ S_io_read (struct protid *protid,
 
   pthread_mutex_lock (&np->lock);
 
-  /* TODO: If user_open_flags & O_NOLINK and we don't have
-     an io_fid yet, ensure we have stat, and either parse symlink
-     target from there, or use Treadlink.  */
+  /* O_NOLINK symlink ports carry their payload as the link
+     target, fetched with Treadlink (glibc readlinkat does an
+     O_NOLINK lookup, then dir_lookup "" + io_read).  Such nodes
+     are never opened on the server, so serve the read from the
+     cached target instead of Tread. */
+  if (np->qid.type & (P9_MODE_SYMLINK >> 24))
+    {
+      char *target;
+      size_t tlen, avail;
+      loff_t pos;
+
+      target = p9_fetch_link_target (np, protid->walk_fid, &err);
+      if (!target)
+        goto out;
+
+      tlen = strlen (target);
+      pos = (offset == -1) ? po->offset : offset;
+      if (pos < 0 || (loff_t) tlen <= pos)
+        {
+          *datalen = 0;
+          free (target);
+          goto out;
+        }
+
+      avail = tlen - (size_t) pos;
+      if (avail > amount)
+        avail = amount;
+      if (avail > *datalen)
+        {
+          /* Too large for the inline reply buffer. */
+          err = acquire_reply_cache (np, avail, data);
+          if (err)
+            {
+              avail = *datalen;
+              err = 0;
+            }
+        }
+      if (avail > *datalen)
+        avail = *datalen;
+      memcpy (*data, target + pos, avail);
+      *datalen = avail;
+      if (offset == -1)
+        po->offset += avail;
+      free (target);
+      goto out;
+    }
+
   err = p9_ensure_open (protid, O_READ);
   if (err)
     goto out;
