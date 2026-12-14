@@ -211,9 +211,10 @@ p9_dirent_deserialize (size_t size, const unsigned char *data,
                        size_t *restrict consumed,
                        uint64_t *next_offset,
                        struct p9_qid *qid,
-                       unsigned char *type, char **name)
+                       unsigned char *type,
+                       const char **name, size_t *name_len)
 {
-  uint16_t name_len;
+  uint16_t len;
 
   if (size < 13 + 8 + 1 + 2)
     return EIO;
@@ -237,15 +238,18 @@ p9_dirent_deserialize (size_t size, const unsigned char *data,
   memcpy (type, data + *consumed, 1);
   (*consumed)++;
 
-  memcpy (&name_len, data + *consumed, 2);
-  name_len = le16toh (name_len);
+  memcpy (&len, data + *consumed, 2);
+  len = le16toh (len);
   *consumed += 2;
-  if (*consumed + name_len > size)
+  if (*consumed + len > size)
     return EIO;
-  *name = strndup ((const char *) data + *consumed, name_len);
-  if (name == NULL)
-    return errno;
-  *consumed += name_len;
+  /* Zero-copy: the name stays in the caller's buffer (the readdir
+     fill), valid until the next fill overwrites it.  The caller
+     copies it into the reply before advancing, so no allocation
+     per entry is needed.  */
+  *name = (const char *) data + *consumed;
+  *name_len = len;
+  *consumed += len;
 
   return 0;
 }

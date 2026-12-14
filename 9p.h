@@ -200,7 +200,8 @@ p9_dirent_deserialize (size_t size, const unsigned char *data,
                        size_t *restrict consumed,
                        uint64_t *next_offset,
                        struct p9_qid *qid,
-                       unsigned char *type, char **name);
+                       unsigned char *type,
+                       const char **name, size_t *name_len);
 
 enum p9_mode
 {
