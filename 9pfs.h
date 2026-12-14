@@ -164,6 +164,10 @@ void p9_release_peropen (struct peropen *po);
 void p9_nref (struct node *np);
 void p9_nrele (struct node *np);
 void p9_nput (struct node *np);
+/* Free NP (caller holds np->lock, hard==0 && weak==0).  Frees owned
+   strings, destroys the lock, unlinks an orphaned mkfile temp and
+   clunks owned fids.  Called by p9_nput/p9_nrele on last drop.  */
+void p9_node_drop (struct node *np);
 
 enum
 {

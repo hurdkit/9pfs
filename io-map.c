@@ -71,6 +71,10 @@ S_io_map (struct protid *protid,
                     "2", &n_qids);
       if (err)
         {
+          /* Clear the fid: leaving it set leaks the number and
+             trips the assert above on the next io_map, and
+             node-drop would clunk a fid that was never walked. */
+          np->pager_fid = P9_NO_FID;
           pthread_mutex_unlock (&np->lock);
           return err;
         }

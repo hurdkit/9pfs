@@ -104,10 +104,8 @@ S_dir_mkfile (struct protid *dir, int flags,
   /* Remember which directory fid to unlink the temp name from
      later (dir_link needs it).  Keep a private dup so the caller's
      dir protid staying alive is not required after this returns;
-     it is clunked by release-protid via the node's mkfile_dir_fid
-     only when the node is dropped... nodes here are never freed
-     (p9_nput drops without freeing), so a leaked fid per mkfile
-     is the accepted cost, matching the existing node leak TODO. */
+     the node owns it and node-drop clunks it (and unlinks an
+     orphaned temp) on last release. */
   dir_fid_copy = p9_fid_alloc ();
   err = p9_rpc (P9_WALK_REQUEST,
                 "442", dir->walk_fid, dir_fid_copy, 0,
@@ -139,17 +137,22 @@ S_dir_mkfile (struct protid *dir, int flags,
   if (!po)
     {
       err = errno;
-      p9_rpc (P9_CLUNK_REQUEST, "4", fid, "");
-      p9_rpc (P9_CLUNK_REQUEST, "4", dir_fid_copy, "");
+      /* Node owns fid/dir_fid_copy/temp_name now; dropping the
+         creator ref frees the node and clunks/unlinks via
+         node-drop.  Do not clunk here as well (double-clunk). */
+      p9_nrele (np);
       return err;
     }
 
   err = iohelp_dup_iouser (&cred, dir->user);
   if (err)
     {
+      /* Peropen release drops its hard ref; the creator ref is
+         demoted below via nrele only when no protid took the
+         node.  Here releasing the peropen leaves hard==1 (the
+         creator ref), so demote to reach zero and free. */
       p9_release_peropen (po);
-      p9_rpc (P9_CLUNK_REQUEST, "4", fid, "");
-      p9_rpc (P9_CLUNK_REQUEST, "4", dir_fid_copy, "");
+      p9_nrele (np);
       return err;
     }
 
@@ -159,8 +162,7 @@ S_dir_mkfile (struct protid *dir, int flags,
       err = errno;
       p9_release_peropen (po);
       iohelp_free_iouser (cred);
-      p9_rpc (P9_CLUNK_REQUEST, "4", fid, "");
-      p9_rpc (P9_CLUNK_REQUEST, "4", dir_fid_copy, "");
+      p9_nrele (np);
       return err;
     }
 

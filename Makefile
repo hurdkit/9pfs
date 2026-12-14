@@ -7,7 +7,7 @@ FSYS_SRCS = $(patsubst %.c,%.o,$(wildcard fsys-*.c))
 FS_SRCS = $(patsubst %.c,%.o,$(wildcard file-*.c) $(wildcard dir-*.c))
 
 SRCS =  9p.o 9pfs.o 9p-rpc.o 9p-err.o main.o \
-	nref.o nrele.o nput.o \
+	nref.o nrele.o nput.o node-drop.o \
 	fid-alloc.o fid-free.o \
 	make-node.o make-peropen.o make-protid.o \
 	release-protid.o release-peropen.o \
