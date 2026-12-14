@@ -39,8 +39,19 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct hurd_ihash interest_table
   = HURD_IHASH_INITIALIZER (offsetof (struct p9_response_interest, locp));
 static int some_thread_is_reading = 0;
-/* TODO: Use a more sophisticated free tag tracking mechanism.  */
-static uint16_t next_tag = ~0;
+/* Tag 0xFFFF (NOTAG) is reserved by the protocol for tagless
+   messages; tag 0 is held by the one-shot Tversion at startup.
+   The allocator starts at 1 and wraps 0xFFFE -> 1, skipping both
+   reserved values.  A plain incrementing uint16_t handed out
+   NOTAG after 65535 requests (~2200 create+unlink cycles here):
+   the server then answers tagless with NOTAG, which collides
+   with the still-long-lived early interest and poisons the
+   connection for every later RPC.  Skipping reserved tags on
+   wrap keeps every wraparound safe.  Wrap onto an in-flight tag
+   remains impossible in practice: the outstanding cap (128) is
+   far below the 65534-tag space.  */
+#define P9_NOTAG 0xFFFFu
+static uint16_t next_tag = 1;
 
 static pthread_mutex_t write_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -118,19 +129,32 @@ struct p9_buffer
   size_t size;
 };
 
-/* Heap buffers holding the message being sent and the message body
-   being received.  Both start at 64 KiB, which covers version
-   negotiation, and grow to fit larger messages.  write_mutex guards
-   the send buffer, the reading token guards the receive buffer.  */
+/* Heap buffer holding the message being sent.  Starts at 64 KiB,
+   which covers version negotiation, and grows to fit larger
+   messages.  Guarded by write_mutex.  */
 static struct p9_buffer p9_send_buffer;
-static struct p9_buffer p9_recv_buffer;
 
-/* The parse cursor for the message body in the receive buffer, and
-   the position one past its end.  */
-static unsigned char *p9_recv_cursor;
-static unsigned char *p9_recv_end;
+/* Persistent receive stream buffer.  The connection is a byte
+   stream (the virtio-9p char device, or a socket), so every reply
+   used to cost two device_read Mach RPCs: a 7-byte header read,
+   then a body read into a shared scratch buffer that the parse
+   then copied field by field into its destinations.  Instead, one
+   buffered stream feeds every reader: bytes already pulled from
+   the connection stay here (pushback for over-read), headers are
+   assembled from it without a syscall when possible, and message
+   bodies are read straight into their parse destinations with the
+   stream as the only staging.  Guarded by the reading token
+   (some_thread_is_reading): only the token holder touches it.  */
+static struct p9_buffer p9_recv_stream;
+static unsigned char *p9_recv_pos;   /* first unconsumed byte */
+static unsigned char *p9_recv_fill;  /* one past the last valid byte */
 
-#define P9_MIN_BUFFER_SIZE (64 * 1024)
+/* Fetch granularity for the stream buffer.  Large enough that a
+   typical reply arrives in one device_read, small enough that
+   over-read waste stays bounded.  Grows to fit a single stream
+   read that must hold a whole message header plus body prefix.  */
+#define P9_RECV_CHUNK_SIZE (64 * 1024)
+#define P9_MIN_BUFFER_SIZE P9_RECV_CHUNK_SIZE
 
 error_t
 p9_register_interest (struct p9_response_interest *interest)
@@ -139,23 +163,70 @@ p9_register_interest (struct p9_response_interest *interest)
 
   pthread_mutex_lock (&mutex);
   interest->tag = next_tag++;
+  if (next_tag == 0 || next_tag == P9_NOTAG)
+    next_tag++;
   err = hurd_ihash_add (&interest_table, interest->tag, interest);
   pthread_mutex_unlock (&mutex);
 
   return err;
 }
 
-/* Read exactly N bytes from FD into BUF, looping over short reads.
-   Return 0 on success, or an error code if the connection fails or
-   ends before N bytes have arrived.  */
+/* Ensure at least N bytes are buffered in the receive stream,
+   compacting unconsumed bytes to the buffer start and growing the
+   buffer when one field needs more than a chunk.  Reading past
+   the field is fine: surplus bytes stay buffered (pushback) for
+   the next field or message.  Only the reading-token holder may
+   call this.  */
 static error_t
-readn (int fd, void *buf, size_t n)
+p9_stream_ensure (size_t n)
 {
-  unsigned char *p = buf;
+  size_t avail = (size_t) (p9_recv_fill - p9_recv_pos);
 
-  while (n > 0)
+  if (avail >= n)
+    return 0;
+
+  /* Compact: move the unconsumed tail to the start.  */
+  if (avail > 0 && p9_recv_pos != p9_recv_stream.buffer)
+    memmove (p9_recv_stream.buffer, p9_recv_pos, avail);
+  p9_recv_pos = p9_recv_stream.buffer;
+  p9_recv_fill = p9_recv_stream.buffer + avail;
+
+  /* Invariant: buffered bytes can never exceed the buffer.  A
+     violation here means pos/fill accounting desynchronized (a
+     programming error, not a server condition); fail the read
+     instead of growing without bound on corrupt state.  */
+  assert_backtrace (avail <= p9_recv_stream.size);
+
+  if (p9_recv_stream.size < avail + n
+      || p9_recv_stream.size < P9_RECV_CHUNK_SIZE)
     {
-      ssize_t nread = read (fd, p, n);
+      size_t want = avail + n;
+      unsigned char *grown;
+
+      /* Growth is driven by a single field's need (n is a small
+         field via p9_take, or the 7-byte header).  Clamp the
+         result to a sane bound so a corrupt avail cannot force
+         unbounded allocation; fields larger than the clamp are
+         blobs and go through readn, not ensure.  */
+      if (want < P9_RECV_CHUNK_SIZE)
+        want = P9_RECV_CHUNK_SIZE;
+      else if (want > P9_RECV_CHUNK_SIZE * 16)
+        want = P9_RECV_CHUNK_SIZE * 16;
+      grown = realloc (p9_recv_stream.buffer, want);
+      if (!grown)
+        return ENOMEM;
+      p9_recv_pos = grown;
+      p9_recv_fill = grown + avail;
+      p9_recv_stream.buffer = grown;
+      p9_recv_stream.size = want;
+    }
+
+  while (avail < n)
+    {
+      ssize_t nread;
+
+      nread = read (p9_conn_in_fd, p9_recv_fill,
+                    p9_recv_stream.size - avail);
       if (nread < 0)
         {
           if (errno == EINTR)
@@ -165,9 +236,68 @@ readn (int fd, void *buf, size_t n)
       if (nread == 0)
         /* The connection ended mid-message.  */
         return EIO;
-      p += nread;
-      n -= nread;
+      p9_recv_fill += nread;
+      avail += (size_t) nread;
     }
+  return 0;
+}
+
+/* Read exactly N bytes from the connection into BUF.  Buffered
+   pushback bytes are served first; any remainder is read straight
+   into BUF, so large payloads (Tread bodies) never stage through
+   a scratch buffer.  The fd read is capped at the remaining
+   count, so it can never consume bytes of the next message.
+   Only the reading-token holder may call this.  */
+static error_t
+readn (void *buf, size_t n)
+{
+  unsigned char *p = buf;
+  size_t avail = (size_t) (p9_recv_fill - p9_recv_pos);
+
+  if (avail > 0)
+    {
+      size_t take = avail < n ? avail : n;
+      memcpy (p, p9_recv_pos, take);
+      p9_recv_pos += take;
+      p += take;
+      n -= take;
+    }
+
+  while (n > 0)
+    {
+      ssize_t nread = read (p9_conn_in_fd, p, n);
+
+      if (nread < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return errno;
+        }
+      if (nread == 0)
+        return EIO;
+      p += nread;
+      n -= (size_t) nread;
+    }
+  return 0;
+}
+
+/* Read one 7-byte message header into HEADER through the stream
+   buffer: ensure fills the buffer (header plus as much body as one
+   connection read delivers), so the common small reply costs a
+   single connection read instead of a separate header read.  On a
+   socket transport this also over-reads into the following reply,
+   which stays buffered as pushback.  Only the reading-token holder
+   may call this.  */
+static error_t
+p9_read_header (struct p9_header *header)
+{
+  error_t err;
+
+  err = p9_stream_ensure (sizeof *header);
+  if (err)
+    return err;
+  memcpy (header, p9_recv_pos, sizeof *header);
+  p9_recv_pos += sizeof *header;
   return 0;
 }
 
@@ -319,9 +449,10 @@ wait_for_header (struct p9_response_interest *interest)
   some_thread_is_reading = 1;
   pthread_mutex_unlock (&mutex);
 
-  /* Read a message header, converting it from
-     little-endian to native endianness. */
-  err = readn (p9_conn_in_fd, &header, sizeof (header));
+  /* Read a message header through the stream buffer, converting
+     it from little-endian to native endianness.  Over-read stays
+     buffered for the body parse that follows. */
+  err = p9_read_header (&header);
   if (err)
     goto out;
 
@@ -644,24 +775,83 @@ p9_send (enum p9_message_type type,
   return err;
 }
 
-/* Return a pointer to the next N bytes of the message body being parsed
-   and advance the cursor past them, or return NULL if the message ends
-   before that many bytes.  Only the thread holding the reading token
-   may call this.  */
-static unsigned char *
-p9_take (size_t n)
-{
-  unsigned char *field = p9_recv_cursor;
+/* Remaining unparsed bytes of the message currently being parsed.
+   Set by p9_do_vrecv from the header size; decremented as fields
+   are consumed.  Global (not per-interest) state: safe only
+   because the reading token (some_thread_is_reading) serializes
+   all parsing — background collection and foreground receive both
+   run under the token.  Never parse outside the token without
+   making this per-message state first.  */
+static uint32_t p9_parse_remaining;
 
-  if ((size_t) (p9_recv_end - p9_recv_cursor) < n)
+/* Return a pointer to the next N bytes of the message body being
+   parsed, ensuring they are buffered in the receive stream, and
+   advance the stream position past them.  Return NULL if the
+   message ends before that many bytes, or the connection fails
+   (the caller cannot distinguish; both mean the reply is unusable
+   and the stream take has already advanced, matching the old
+   behaviour of failing the parse).  Small fields (ints, sizes,
+   string payloads) go through here: they are small, and serving
+   them from the stream buffer means one connection read typically
+   covers the whole small reply.  Blob fields ('d') do NOT use
+   this: they are read straight into their destination by readn.
+   Only the thread holding the reading token may call this.  */
+static unsigned char *
+p9_take (size_t n, error_t *err_out)
+{
+  unsigned char *field;
+  error_t err;
+
+  *err_out = 0;
+  if (n > p9_parse_remaining)
     return NULL;
-  p9_recv_cursor += n;
+  err = p9_stream_ensure (n);
+  if (err)
+    {
+      *err_out = err;
+      return NULL;
+    }
+  field = p9_recv_pos;
+  p9_recv_pos += n;
+  p9_parse_remaining -= (uint32_t) n;
   return field;
+}
+
+/* Discard the unparsed remainder of the current message so the
+   stream stays framed on the next header.  The old scratch-buffer
+   design got this for free by reading whole bodies up front; a
+   stream parser must drain explicitly on every early-exit path
+   (EOVERFLOW, allocation failure, unexpected reply type, short
+   format), or leftover body bytes are mistaken for the next
+   message header and every later RPC fails.  Only the
+   reading-token holder may call this.  A drain read failure means
+   the connection is dead; report it only when the parse itself
+   succeeded, since the parse error is the more useful diagnosis.  */
+static error_t
+p9_drain_message_body (error_t parse_err)
+{
+  char scratch[256];
+  error_t err = 0;
+
+  while (p9_parse_remaining > 0)
+    {
+      size_t chunk = p9_parse_remaining < sizeof scratch
+        ? p9_parse_remaining : sizeof scratch;
+
+      err = readn (scratch, chunk);
+      if (err)
+        break;
+      p9_parse_remaining -= (uint32_t) chunk;
+    }
+  if (err && !parse_err)
+    return err;
+  return parse_err;
 }
 
 /* Wrap up a message whose body has been fully read from the connection.
    Complain when BYTES_READ, which counts the seven header bytes, falls
-   short of the message size, then hand the reading token back and wake
+   short of the message size, drain any unparsed remainder (see
+   p9_drain_message_body), then hand the reading token back and wake
    up another waiter.  Pass the message size as BYTES_READ to skip the
    complaint.  */
 static error_t
@@ -675,6 +865,8 @@ p9_finish_message (struct p9_response_interest *interest,
              PRIu32 " of %" PRIu32 " bytes in the message",
              interest->type, bytes_read, interest->size);
     }
+
+  err = p9_drain_message_body (err);
 
   if (p9_dump_exchanges)
     fprintf (stderr, "\n");
@@ -698,9 +890,9 @@ p9_finish_message (struct p9_response_interest *interest,
   return err;
 }
 
-/* Parse the fields of the received message out of the receive buffer,
-   following FORMAT.  Only the thread holding the reading token may
-   call this.  */
+/* Parse the fields of the message currently being received from the
+   stream, following FORMAT.  Only the thread holding the reading
+   token may call this.  */
 static error_t
 p9_do_vparse (struct p9_response_interest *interest,
               enum p9_message_type request_type,
@@ -750,9 +942,9 @@ p9_do_vparse (struct p9_response_interest *interest,
 
         case '1':
           n1p = va_arg (ap, unsigned char *);
-          field = p9_take (1);
+          field = p9_take (1, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n1p, field, 1);
           bytes_read++;
           if (p9_dump_exchanges)
@@ -761,9 +953,9 @@ p9_do_vparse (struct p9_response_interest *interest,
 
         case '2':
           n2p = va_arg (ap, uint16_t *);
-          field = p9_take (2);
+          field = p9_take (2, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n2p, field, 2);
           bytes_read += 2;
           *n2p = le16toh (*n2p);
@@ -773,9 +965,9 @@ p9_do_vparse (struct p9_response_interest *interest,
 
         case '4':
           n4p = va_arg (ap, uint32_t *);
-          field = p9_take (4);
+          field = p9_take (4, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n4p, field, 4);
           bytes_read += 4;
           *n4p = le32toh (*n4p);
@@ -785,9 +977,9 @@ p9_do_vparse (struct p9_response_interest *interest,
 
         case '8':
           n8p = va_arg (ap, uint64_t *);
-          field = p9_take (8);
+          field = p9_take (8, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n8p, field, 8);
           bytes_read += 8;
           *n8p = le64toh (*n8p);
@@ -798,9 +990,9 @@ p9_do_vparse (struct p9_response_interest *interest,
         case 'd':
           n4p = va_arg (ap, uint32_t *);
           size = *n4p;
-          field = p9_take (4);
+          field = p9_take (4, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n4p, field, 4);
           bytes_read += 4;
           *n4p = le32toh (*n4p);
@@ -812,24 +1004,30 @@ p9_do_vparse (struct p9_response_interest *interest,
               goto out;
             }
           ptr = va_arg (ap, char *);
-          field = p9_take (*n4p);
-          if (!field)
-            goto truncated;
-          memcpy (ptr, field, *n4p);
+          /* Read the blob straight into its destination: buffered
+             pushback first, then fd reads capped at the blob size
+             so the next message is never consumed.  This removes
+             the old scratch-buffer staging copy for Tread bodies. */
+          if (*n4p > p9_parse_remaining)
+            goto truncated_or_err;
+          err = readn (ptr, *n4p);
+          if (err)
+            goto out;
+          p9_parse_remaining -= *n4p;
           bytes_read += *n4p;
           break;
 
         case 's':
           dptr = va_arg (ap, char **);
-          field = p9_take (2);
+          field = p9_take (2, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (&string_size, field, 2);
           bytes_read += 2;
           string_size = le16toh (string_size);
-          field = p9_take (string_size);
+          field = p9_take (string_size, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           *dptr = malloc (string_size + 1);
           if (!*dptr)
             {
@@ -847,9 +1045,9 @@ p9_do_vparse (struct p9_response_interest *interest,
         case 'Q':
           n2p = va_arg (ap, uint16_t *);
           qbuf = va_arg (ap, struct p9_qid **);
-          field = p9_take (2);
+          field = p9_take (2, &err);
           if (!field)
-            goto truncated;
+            goto truncated_or_err;
           memcpy (n2p, field, 2);
           bytes_read += 2;
           *n2p = le16toh (*n2p);
@@ -863,26 +1061,26 @@ p9_do_vparse (struct p9_response_interest *interest,
             }
           for (qptr = *qbuf; qptr < *qbuf + *n2p; qptr++)
             {
-              field = p9_take (1);
+              field = p9_take (1, &err);
               if (!field)
-                goto truncated;
+                goto truncated_or_err;
               memcpy (&qptr->type, field, 1);
               bytes_read++;
               if (p9_dump_exchanges)
                 fprintf (stderr, " %" PRIu8, qptr->type);
 
-              field = p9_take (4);
+              field = p9_take (4, &err);
               if (!field)
-                goto truncated;
+                goto truncated_or_err;
               memcpy (&qptr->version, field, 4);
               bytes_read += 4;
               qptr->version = le32toh (qptr->version);
               if (p9_dump_exchanges)
                 fprintf (stderr, " %" PRIu32, qptr->version);
 
-              field = p9_take (8);
+              field = p9_take (8, &err);
               if (!field)
-                goto truncated;
+                goto truncated_or_err;
               memcpy (&qptr->path, field, 8);
               bytes_read += 8;
               qptr->path = le64toh (qptr->path);
@@ -899,14 +1097,17 @@ p9_do_vparse (struct p9_response_interest *interest,
  out:
   return p9_finish_message (interest, bytes_read, err);
 
- truncated:
-  /* The message ended in the middle of a field.  */
-  err = EIO;
+ truncated_or_err:
+  /* The message ended in the middle of a field, or the stream
+     read failed (ENOMEM/EIO from p9_take).  Preserve the real
+     error when p9_take reported one; truncation alone is EIO.  */
+  if (!err)
+    err = EIO;
   goto out;
 }
 
-/* Parse the fields of the message currently waiting in the receive
-   buffer.  Used for recursively decoding error replies.  */
+/* Parse the fields of the message currently being received.
+   Used for recursively decoding error replies.  */
 static error_t
 p9_do_recv (struct p9_response_interest *interest,
             enum p9_message_type request_type,
@@ -922,19 +1123,18 @@ p9_do_recv (struct p9_response_interest *interest,
   return err;
 }
 
-/* Receive the body of the message this interest has been woken up for,
-   load it into the receive buffer, and dispatch on its type.  We hold
-   the reading token on entry.  */
+/* Receive the body of the message this interest has been woken up for
+   and dispatch on its type.  The body is parsed directly from the
+   receive stream (p9_take / readn), so small replies cost a single
+   buffered connection read and blob payloads land in their final
+   destination.  We hold the reading token on entry.  */
 static error_t
 p9_do_vrecv (struct p9_response_interest *interest,
              enum p9_message_type request_type,
              const char *format, va_list ap)
 {
   error_t err;
-  uint32_t body_size;
 
-  /* Load the whole body of the message into the receive buffer, so
-     that parsing the fields never has to touch the connection again.  */
   if (interest->size < sizeof (struct p9_header)
       || interest->size > p9_max_message_size)
     {
@@ -944,17 +1144,7 @@ p9_do_vrecv (struct p9_response_interest *interest,
       return p9_finish_message (interest, interest->size, EIO);
     }
 
-  body_size = interest->size - sizeof (struct p9_header);
-  err = p9_grow_buffer (&p9_recv_buffer, body_size);
-  if (err)
-    return p9_finish_message (interest, interest->size, err);
-
-  err = readn (p9_conn_in_fd, p9_recv_buffer.buffer, body_size);
-  if (err)
-    return p9_finish_message (interest, interest->size, err);
-
-  p9_recv_cursor = p9_recv_buffer.buffer;
-  p9_recv_end = p9_recv_buffer.buffer + body_size;
+  p9_parse_remaining = interest->size - sizeof (struct p9_header);
 
   if (interest->type == request_type + 1)
     /* All good: go parse the fields.  */
@@ -989,8 +1179,10 @@ p9_do_vrecv (struct p9_response_interest *interest,
     }
 
   /* Other than in error replies,
-     we only expect matching types.  */
-  return p9_finish_message (interest, sizeof (struct p9_header), EIEIO);
+     we only expect matching types.  Route through
+     p9_finish_message so the unread body is drained and the
+     stream stays framed for the next reply.  */
+  return p9_finish_message (interest, interest->size, EIEIO);
 }
 
 static error_t
@@ -1044,7 +1236,18 @@ p9_rpc (enum p9_message_type request_type,
   err = p9_vsend (request_type, interest.tag,
                   request_format, &ap);
   if (err)
-    goto out;
+    {
+      /* Nothing was sent, so no reply will arrive.  Unregister
+         before the stack interest dies: leaving the entry behind
+         dangles a pointer that a wrapped tag would later
+         dispatch a reply to.  Same discipline as the noreply
+         send-failure path. */
+      pthread_mutex_lock (&mutex);
+      hurd_ihash_locp_remove (&interest_table, interest.locp);
+      pthread_mutex_unlock (&mutex);
+      pthread_cond_destroy (&interest.cond);
+      goto out;
+    }
 
   response_format = va_arg (ap, const char *);
 
@@ -1096,10 +1299,16 @@ p9_collect_bg_reply (struct p9_response_interest *interest)
       err = p9_recv_collected (interest, P9_CLUNK_REQUEST, "");
       break;
     default:
-      /* Fire-and-forget is only ever used for writes and clunks;
-         anything else would desynchronize the stream framing.  */
-      assert_backtrace (!"unexpected background request type");
-      err = EIO;
+      /* Fire-and-forget is only ever used for writes and clunks.
+         Anything else is a programming error; still consume the
+         reply through the generic path so the token is released
+         and the body drained by p9_finish_message, instead of
+         aborting the translator on assert_backtrace.  The reply
+         type check inside will fail (unexpected type), which is
+         the graceful EIO outcome.  */
+      error (0, 0, "unexpected background request type %d",
+             interest->bg_request_type);
+      err = p9_recv_collected (interest, interest->bg_request_type, "");
       break;
     }
   if (err)
@@ -1152,7 +1361,7 @@ p9_bg_reader (void *unused)
       some_thread_is_reading = 1;
       pthread_mutex_unlock (&mutex);
 
-      err = readn (p9_conn_in_fd, &header, sizeof (header));
+      err = p9_read_header (&header);
       if (err)
         goto dead;
 
